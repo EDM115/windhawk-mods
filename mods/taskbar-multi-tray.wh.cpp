@@ -11,7 +11,7 @@
 // @include         explorer.exe
 // @include         ShellHost.exe
 // @architecture    x86-64
-// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lcomctl32
+// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lcomctl32 -ldwmapi
 // @license         MIT
 // ==/WindhawkMod==
 
@@ -154,6 +154,7 @@ Unload first stops redirection, then waits synchronously for the taskbar thread 
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <shellscalingapi.h>
 
 #undef GetCurrentTime
@@ -296,6 +297,9 @@ struct SharedProxyState {
 };
 
 SharedProxyState g_sharedProxyState SHARED_SECTION = {};
+
+// Control-center window opened through a copied taskbar. While it stays visible, an expired control-center context is kept alive : Explorer re-runs the panel placement from "primary monitor" queries whenever the work area changes (for example when an auto-hide taskbar slides away), long after the click context would have expired.
+std::atomic<LONG_PTR> g_controlCenterHoldWnd SHARED_SECTION = {};
 // Match KeyboardHosting's asynchronous approval to the system-icon request Explorer actually launched
 enum class InputPanelKind : UINT32 { Other, Keyboard, Language, Emoji };
 
@@ -1065,6 +1069,49 @@ HMONITOR GetActiveProxyFlyoutMonitor(bool includeSystemPanel = false);
 LONG ClearSharedProxyFlyoutMonitorState();
 bool TryGetActiveProxyFlyoutContext(ProxyFlyoutContext* context, bool includeSystemPanel = false);
 
+/// True while the control-center window opened from a copied taskbar is still on screen. Hidden windows release the hold. The visibility check is cached per process for a few milliseconds because the monitor hooks are hot.
+bool IsControlCenterHoldActive() {
+    HWND holdWnd = reinterpret_cast<HWND>(g_controlCenterHoldWnd.load(std::memory_order_acquire));
+
+    if (!holdWnd) {
+        return false;
+    }
+
+    static std::atomic<LONG_PTR> cachedWnd{0};
+    static std::atomic<DWORD> cachedTick{0};
+    static std::atomic<bool> cachedShown{false};
+    DWORD now = GetTickCount();
+
+    if (cachedWnd.load(std::memory_order_acquire) == reinterpret_cast<LONG_PTR>(holdWnd)
+        && now - cachedTick.load(std::memory_order_acquire) < 50) {
+        return cachedShown.load(std::memory_order_acquire);
+    }
+
+    bool shown = IsWindow(holdWnd) && IsWindowVisible(holdWnd);
+
+    if (shown) {
+        DWORD cloaked = 0;
+
+        if (SUCCEEDED(DwmGetWindowAttribute(holdWnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) {
+            shown = false;
+        }
+    }
+
+    cachedShown.store(shown, std::memory_order_release);
+    cachedTick.store(now, std::memory_order_release);
+    cachedWnd.store(reinterpret_cast<LONG_PTR>(holdWnd), std::memory_order_release);
+
+    if (!shown) {
+        LONG_PTR expected = reinterpret_cast<LONG_PTR>(holdWnd);
+
+        if (g_controlCenterHoldWnd.compare_exchange_strong(expected, 0)) {
+            Wh_Log(L"control center window 0x%p closed, releasing its monitor hold", holdWnd);
+        }
+    }
+
+    return shown;
+}
+
 /// Returns a coherent stack copy of the currently armed flyout context or false when none. The read path derives all fields from one shared seqlock snapshot and never writes the process-local mirror.
 bool TryGetActiveProxyFlyoutContext(ProxyFlyoutContext* context, bool includeSystemPanel) {
     // Fast path for the hot hooks : every MonitorFrom*/placement/dispatch call in two processes funnels through here and with no shared context one plain read settles it without the full seqlock snapshot. Arming publishes the monitor through the seqlock with barriers, so a racy null read here can only delay redirection by one query.
@@ -1079,7 +1126,8 @@ bool TryGetActiveProxyFlyoutContext(ProxyFlyoutContext* context, bool includeSys
         return false;
     }
 
-    if (static_cast<LONG>(context -> untilTick - GetTickCount()) <= 0) {
+    if (static_cast<LONG>(context -> untilTick - GetTickCount()) <= 0
+        && !(context -> kind == kNativeControlCenter && IsControlCenterHoldActive())) {
         // Clear the shared context only when it is still the generation this read observed. An expiry racing a concurrent click on another monitor (or in the other process) must never wipe the freshly armed context and a failed snapshot read means a writer is mid-arm right now, so leave the shared state to the next successful read.
         if (hasSharedSnapshot && g_sharedProxyState.proxyFlyoutGeneration.load(std::memory_order_acquire) == snapshot.proxyFlyoutGeneration) {
             ClearSharedProxyFlyoutMonitorState();
@@ -1507,6 +1555,11 @@ HMONITOR WINAPI MonitorFromWindow_Hook(HWND hWnd, DWORD flags) {
             );
 
             if (wcscmp(className, L"ControlCenterWindow") == 0) {
+                if (context.kind == kNativeControlCenter
+                    && g_controlCenterHoldWnd.exchange(reinterpret_cast<LONG_PTR>(hWnd)) != reinterpret_cast<LONG_PTR>(hWnd)) {
+                    Wh_Log(L"holding control center window 0x%p on monitor %d while it stays open", hWnd, GetMonitorIndex(monitor));
+                }
+
                 ShortenActiveFlyoutMonitorContext(kNativeFlyoutMonitorContextAfterPlacementMs, L"ControlCenterWindow placement");
             } else if (wcscmp(className, L"Xaml_WindowedPopupClass") == 0 && nativeControlCenterOrContextMenu) {
                 ShortenActiveFlyoutMonitorContext(kNativeFlyoutMonitorContextAfterPlacementMs, L"control center context popup placement");
@@ -4968,6 +5021,7 @@ bool GetNativeFlyoutAnchorPoint(HWND hWnd, LPARAM lParam, WPARAM flyoutKind, POI
 
 /// Clears only the cross-process seqlock state. Hot read paths use this on expiry/dead-monitor cleanup so they don't mutate the process-local mirror.
 LONG ClearSharedProxyFlyoutMonitorState() {
+    g_controlCenterHoldWnd.store(0, std::memory_order_release);
     BeginSharedProxyStateWrite();
     g_sharedProxyState.proxyFlyoutMonitor.store(nullptr, std::memory_order_release);
     g_sharedProxyState.proxyFlyoutUntilTick = 0;
